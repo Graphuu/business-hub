@@ -11,6 +11,7 @@ is all most people need; the rest are conveniences for development.
     python run.py build            rebuild the frontend only
     python run.py dev              backend + Vite dev server together, live-reloading
     python run.py reset            delete local DuckDB/SQLite data files
+    python run.py reset-password NAME   set a new password for a locked-out user
 """
 
 import argparse
@@ -86,6 +87,11 @@ def seed_demo_data():
         req = urllib.request.Request(f"{BASE_URL}/api/seed/mock", method="POST")
         with urllib.request.urlopen(req, timeout=60) as resp:
             print("Demo data seeded." if resp.status == 200 else f"Seed request returned status {resp.status}.")
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            print("Access control is on: sign in as an admin and use Reseed Demo Data in the sidebar.")
+        else:
+            print(f"Seeding failed: {e}")
     except Exception as e:
         print(f"Seeding failed: {e}")
 
@@ -180,6 +186,14 @@ def cmd_reset(args):
     print("Reset complete — restart Business Hub to begin with a clean slate.")
 
 
+def cmd_reset_password(args):
+    if is_healthy():
+        print("Stop Business Hub first: the database is locked while it runs.")
+        return
+    ensure_backend_env()
+    _run([str(VENV_PYTHON), "access.py", args.username], cwd=BACKEND)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Business Hub launcher")
     sub = parser.add_subparsers(dest="command")
@@ -201,6 +215,10 @@ def main():
     p_reset = sub.add_parser("reset", help="Delete local DuckDB/SQLite data files")
     p_reset.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
     p_reset.set_defaults(func=cmd_reset)
+
+    p_password = sub.add_parser("reset-password", help="Set a new password for a locked-out user")
+    p_password.add_argument("username")
+    p_password.set_defaults(func=cmd_reset_password)
 
     args = parser.parse_args()
     if args.command is None:

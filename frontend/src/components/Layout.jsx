@@ -1,23 +1,28 @@
 import { AnimatePresence, motion } from 'framer-motion'
 import {
-  Database, GitBranch, LayoutDashboard, LayoutGrid,
-  Plug, RefreshCw, Sparkles, TerminalSquare, Wand2,
+  Database, GitBranch, KeyRound, LayoutDashboard, LayoutGrid, LogOut,
+  Plug, RefreshCw, ShieldCheck, Sparkles, TerminalSquare, Wand2,
 } from 'lucide-react'
 import { useState } from 'react'
 import { NavLink, useLocation, useNavigate } from 'react-router-dom'
-import { seedMockDemo } from '../api/businessHub'
+import { changePassword, logout, seedMockDemo } from '../api/businessHub'
+import { useAuth } from './Auth'
+import { Field, Input } from './FormFields'
 import Logo from './Logo'
+import Modal from './Modal'
 import { useToast } from './Toast'
 
 const NAV = [
   { to: '/', label: 'Overview', icon: LayoutGrid, end: true },
-  { to: '/ai', label: 'AI Builder', icon: Wand2, badge: 'AI' },
-  { to: '/sources', label: 'Data Sources', icon: Plug },
-  { to: '/pipelines', label: 'Pipelines', icon: RefreshCw },
-  { to: '/transforms', label: 'Transforms', icon: GitBranch },
+  { to: '/ai', label: 'AI Builder', icon: Wand2, badge: 'AI', permission: 'ai.use' },
+  { to: '/sources', label: 'Data Sources', icon: Plug, permission: 'sources.manage' },
+  { to: '/pipelines', label: 'Pipelines', icon: RefreshCw, permission: 'pipelines.manage' },
+  { to: '/transforms', label: 'Transforms', icon: GitBranch, permission: 'transforms.manage' },
   { to: '/datasets', label: 'Datasets', icon: Database },
-  { to: '/query', label: 'Ad Hoc Query', icon: TerminalSquare },
+  { to: '/query', label: 'Ad Hoc Query', icon: TerminalSquare, permission: 'query.run' },
   { to: '/dashboards', label: 'Dashboards', icon: LayoutDashboard },
+  // No role can hold 'admin', so only admins pass this check.
+  { to: '/governance', label: 'Governance', icon: ShieldCheck, permission: 'admin' },
 ]
 
 const EASE = [0.16, 1, 0.3, 1]
@@ -26,6 +31,8 @@ export default function Layout({ children }) {
   const toast = useToast()
   const navigate = useNavigate()
   const location = useLocation()
+  const { user, accessControl, can } = useAuth()
+  const [changingPassword, setChangingPassword] = useState(false)
   const [seeding, setSeeding] = useState(false)
 
   const reseed = async () => {
@@ -38,6 +45,15 @@ export default function Layout({ children }) {
       toast.error(e.response?.data?.detail || 'Failed to seed demo data')
     } finally {
       setSeeding(false)
+    }
+  }
+
+  const signOut = async () => {
+    try {
+      await logout()
+      window.location.assign('/') // a full load, so nothing this user saw stays in memory
+    } catch {
+      toast.error('Sign-out failed')
     }
   }
 
@@ -63,7 +79,7 @@ export default function Layout({ children }) {
           </div>
 
           <nav className="flex flex-col gap-0.5">
-            {NAV.map((item, i) => (
+            {NAV.filter((item) => !item.permission || can(item.permission)).map((item, i) => (
               <motion.div
                 key={item.to}
                 initial={{ opacity: 0, x: -10 }}
@@ -109,16 +125,32 @@ export default function Layout({ children }) {
         </div>
 
         <div className="px-2">
-          <button
-            onClick={reseed}
-            disabled={seeding}
-            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-md text-left transition-colors hover:bg-ink/[0.05] disabled:opacity-50"
-          >
-            <Sparkles size={14} className={seeding ? 'animate-spin flex-shrink-0' : 'flex-shrink-0'} style={{ color: 'var(--accent-ink)' }} />
-            <span className="text-[13px]" style={{ color: 'var(--text-secondary)' }}>
-              {seeding ? 'Seeding…' : 'Reseed Demo Data'}
-            </span>
-          </button>
+          {accessControl && (
+            <div className="flex items-center gap-1 pl-3 pr-1 py-2 mb-1">
+              <div className="min-w-0 flex-1">
+                <p className="text-[13px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>{user.display_name}</p>
+                <p className="text-[11px] truncate" style={{ color: 'var(--text-secondary)' }}>{user.role_name}</p>
+              </div>
+              <button onClick={() => setChangingPassword(true)} title="Change password" aria-label="Change password" className="p-1.5 rounded-md hover:bg-ink/[0.05]">
+                <KeyRound size={14} style={{ color: 'var(--text-secondary)' }} />
+              </button>
+              <button onClick={signOut} title="Sign out" aria-label="Sign out" className="p-1.5 rounded-md hover:bg-ink/[0.05]">
+                <LogOut size={14} style={{ color: 'var(--text-secondary)' }} />
+              </button>
+            </div>
+          )}
+          {user.is_admin && (
+            <button
+              onClick={reseed}
+              disabled={seeding}
+              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-md text-left transition-colors hover:bg-ink/[0.05] disabled:opacity-50"
+            >
+              <Sparkles size={14} className={seeding ? 'animate-spin flex-shrink-0' : 'flex-shrink-0'} style={{ color: 'var(--accent-ink)' }} />
+              <span className="text-[13px]" style={{ color: 'var(--text-secondary)' }}>
+                {seeding ? 'Seeding…' : 'Reseed Demo Data'}
+              </span>
+            </button>
+          )}
           <p className="px-3 mt-2.5 text-[10.5px] flex items-center gap-1.5" style={{ color: 'var(--text-tertiary)' }}>
             <span className="relative flex w-1.5 h-1.5">
               <span className="absolute inset-0 rounded-full animate-ping" style={{ background: 'var(--accent)', opacity: 0.6 }} />
@@ -142,6 +174,36 @@ export default function Layout({ children }) {
           </motion.div>
         </AnimatePresence>
       </main>
+      {changingPassword && <PasswordModal onClose={() => setChangingPassword(false)} />}
     </div>
+  )
+}
+
+function PasswordModal({ onClose }) {
+  const toast = useToast()
+  const [current, setCurrent] = useState('')
+  const [next, setNext] = useState('')
+
+  const save = async () => {
+    try {
+      await changePassword({ current_password: current, new_password: next })
+      toast.success('Password changed. Your other sessions were signed out.')
+      onClose()
+    } catch (e) {
+      toast.error(e.response?.data?.detail || 'Password change failed')
+    }
+  }
+
+  return (
+    <Modal open onClose={onClose} title="Change password" width={420}>
+      <div className="space-y-4">
+        <Field label="Current password"><Input type="password" value={current} onChange={setCurrent} /></Field>
+        <Field label="New password" hint="At least 8 characters."><Input type="password" value={next} onChange={setNext} /></Field>
+        <div className="flex justify-end gap-2 pt-2">
+          <button onClick={onClose} className="bh-btn-ghost">Cancel</button>
+          <button onClick={save} disabled={!current || !next} className="bh-btn-primary">Change password</button>
+        </div>
+      </div>
+    </Modal>
   )
 }

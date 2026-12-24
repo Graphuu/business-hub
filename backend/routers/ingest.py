@@ -1,8 +1,8 @@
 """Public-facing ingestion endpoint for the webhook push source —
 external systems POST here directly rather than us pulling from them.
-Validated by a per-integration shared secret instead of the rest of
-this app's (nonexistent) auth, since this is the one endpoint the
-outside world calls into."""
+Validated by a per-integration shared secret instead of a signed-in
+user (access.py), since this is the one endpoint the outside world
+calls into."""
 
 import json
 from datetime import datetime, timezone

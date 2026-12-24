@@ -18,13 +18,15 @@ applies it:
    creates transforms, datasets, saved queries, a dashboard and
    auto-laid-out widgets, using the same runners as the rest of the app.
 
-Every SQL statement still goes through sql_guard, so nothing the model
-writes can do more than a user-typed SELECT could.
+Every SQL statement still goes through sql_guard, and may only read the
+tables ai_guardrails allows for the user who asked, so nothing the model
+writes can do more than a SELECT typed by that user could.
 """
 
 import json
 import re
 import time
+from collections.abc import Collection
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Literal, Optional
@@ -32,6 +34,8 @@ from typing import Literal, Optional
 import duckdb
 from pydantic import BaseModel, Field, ValidationError
 
+from access import User
+from ai_guardrails import AIPolicy, Level, ai_tables, authorize_generation, load_policy, safe_value, scrub
 from ai_providers import AIProviderError, build_provider, load_settings, parse_json_object
 from db import db_lock, new_id, safe_identifier
 from query_runner import run_query
@@ -168,12 +172,13 @@ Dashboard widgets — each has its own SELECT, usually over gold (or silver) tab
 Write a one-paragraph summary of the model you designed. Names and descriptions should read well to a business user."""
 
 
-def _user_prompt(profiles: list[dict], other_tables: list[str], goal: str, include_samples: bool) -> str:
+def _user_prompt(profiles: list[dict], other_tables: list[str], goal: str, withheld: list[str]) -> str:
     parts = ["Bronze tables to model:", json.dumps(profiles, default=str, separators=(",", ":"))]
     if other_tables:
         parts += ["", "Other existing tables (you may read them; never use their names as targets):", ", ".join(other_tables)]
-    if not include_samples:
-        parts += ["", "Sample values were withheld for privacy — infer meaning from column names and types."]
+    if withheld:
+        parts += ["", f"Sample values were withheld for privacy in: {', '.join(withheld)} — infer meaning from column names and types."]
+    parts += ["", "Values shown as [redacted] exist in the real data but are hidden from you."]
     parts += ["", f"Goal: {goal.strip()}" if goal and goal.strip() else "Goal: none given — design the most useful analytics this data supports."]
     return "\n".join(parts)
 
@@ -201,13 +206,14 @@ def _short(value, limit: int = 60):
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def profile_tables(conn, tables: list[str], include_samples: bool) -> list[dict]:
+def profile_tables(conn, levels: dict[str, Level], policy: AIPolicy) -> list[dict]:
     profiles = []
-    for table in tables:
+    for table, level in levels.items():
         safe_identifier(table)
+        include_samples = level == "samples"
         cols = conn.execute(
             "SELECT column_name, data_type FROM information_schema.columns "
-            "WHERE table_schema = 'main' AND table_name = ? ORDER BY ordinal_position",
+            "WHERE table_schema = 'main' AND lower(table_name) = ? ORDER BY ordinal_position",
             [table],
         ).fetchall()
         row_count = conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
@@ -227,8 +233,8 @@ def profile_tables(conn, tables: list[str], include_samples: bool) -> list[dict]
             s = stats.get(name, {})
             col = {"name": name, "type": dtype, "approx_distinct": s.get("approx_unique"), "null_pct": _short(s.get("null_percentage"))}
             if include_samples:
-                col["min"] = _short(s.get("min"), 40)
-                col["max"] = _short(s.get("max"), 40)
+                col["min"] = _short(safe_value(policy, name, s.get("min")), 40)
+                col["max"] = _short(safe_value(policy, name, s.get("max")), 40)
             columns.append(col)
 
         profile = {"table": table, "row_count": row_count, "columns": columns}
@@ -237,7 +243,7 @@ def profile_tables(conn, tables: list[str], include_samples: bool) -> list[dict]
         if include_samples:
             cursor = conn.execute(f'SELECT * FROM "{table}" LIMIT {SAMPLE_ROWS}')
             names = [d[0] for d in cursor.description][:MAX_COLUMNS_PER_TABLE]
-            profile["sample_rows"] = [{n: _short(v) for n, v in zip(names, row)} for row in cursor.fetchall()]
+            profile["sample_rows"] = [{n: _short(safe_value(policy, n, v)) for n, v in zip(names, row)} for row in cursor.fetchall()]
         profiles.append(profile)
     return profiles
 
@@ -245,7 +251,15 @@ def profile_tables(conn, tables: list[str], include_samples: bool) -> list[dict]
 # ─── Validation (dry run) ───────────────────────────────────────────────
 
 def _clean_error(e: Exception) -> str:
-    text = str(e).strip().replace("\n", " ")
+    """These go back to the model, so data values DuckDB quotes ("Could not
+    convert string 'ana@x.com' to INT32") are removed. What follows LINE is
+    the model's own SQL and stays."""
+    text = str(e).strip()
+    if isinstance(e, (duckdb.DataError, duckdb.InvalidInputException)):
+        message, line, sql = text.partition("\nLINE ")
+        # strptime errors repeat the value, unquoted, below the first line.
+        text = re.sub(r"""'.*'|".*"|(?<=with value )\S+""", "'…'", message.split("\n")[0]) + line + sql
+    text = text.replace("\n", " ")
     return text if len(text) <= 400 else text[:399] + "…"
 
 
@@ -304,7 +318,7 @@ def _spec_problems(w: PlanWidget, result: dict) -> list[str]:
     return [p for p in problems if p]
 
 
-def _recover(conn, created: list[tuple[str, str]]) -> None:
+def _recover(conn, created: list[tuple[str, str]], access: dict[str, None]) -> None:
     """A runtime error (e.g. a failed CAST) aborts the whole DuckDB
     transaction — start a fresh one and replay what had succeeded so
     later items still see the tables they depend on."""
@@ -316,10 +330,12 @@ def _recover(conn, created: list[tuple[str, str]]) -> None:
     conn.execute("ROLLBACK")
     conn.execute("BEGIN TRANSACTION")
     for sql_text, target in created:
-        run_transform(conn, sql_text, target)
+        run_transform(conn, sql_text, target, access)
 
 
-def validate_plan(plan: Plan) -> dict:
+def validate_plan(plan: Plan, tables: Collection[str]) -> dict:
+    """`tables` are the existing tables the plan may read."""
+    access = dict.fromkeys(tables)
     report = {"transforms": [], "widgets": [], "errors": [], "warnings": []}
     with db_lock() as conn:
         existing = list_available_tables(conn)
@@ -338,11 +354,12 @@ def validate_plan(plan: Plan) -> dict:
                     if not problem:
                         seen.add(t.target_table)
                         try:
-                            item["row_count"] = run_transform(conn, t.sql, t.target_table)
+                            item["row_count"] = run_transform(conn, t.sql, t.target_table, access)
                             created.append((t.sql, t.target_table))
+                            access[t.target_table] = None
                         except Exception as e:
                             problem = _clean_error(e)
-                            _recover(conn, created)
+                            _recover(conn, created, access)
                     if problem:
                         failed.add(t.target_table)
                         item.update(status="error", message=_ui_message(problem))
@@ -359,10 +376,10 @@ def validate_plan(plan: Plan) -> dict:
                     result = {"error": f'Reads "{upstream}", which failed above.'}
                 else:
                     try:
-                        result = run_query(conn, w.sql, max_rows=PREVIEW_ROWS)
+                        result = run_query(conn, w.sql, access, max_rows=PREVIEW_ROWS)
                     except Exception as e:
                         result = {"error": _clean_error(e)}
-                        _recover(conn, created)
+                        _recover(conn, created, access)
                 problems = [result["error"]] if "error" in result else _spec_problems(w, result)
                 if problems:
                     item.update(status="error", message=_ui_message(" ".join(problems)))
@@ -379,8 +396,9 @@ def validate_plan(plan: Plan) -> dict:
 
 # ─── Generate ───────────────────────────────────────────────────────────
 
-def generate_plan(tables: list[str], goal: str = "", include_samples: bool = True) -> dict:
-    tables = list(dict.fromkeys(t.strip() for t in tables if t and t.strip()))
+def generate_plan(user: User, tables: list[str], goal: str = "", include_samples: bool = True) -> dict:
+    tables = list(dict.fromkeys(t.strip().lower() for t in tables if t and t.strip()))
+    goal = scrub(goal)
     if not tables:
         raise PlanError("Select at least one bronze table.")
     if len(tables) > MAX_SOURCE_TABLES:
@@ -390,15 +408,20 @@ def generate_plan(tables: list[str], goal: str = "", include_samples: bool = Tru
     provider = build_provider(settings)
 
     with db_lock() as conn:
-        available = list_available_tables(conn)
-        unknown = [t for t in tables if t not in available]
-        if unknown:
-            raise PlanError(f"Unknown table(s): {', '.join(unknown)}")
-        profiles = profile_tables(conn, tables, include_samples)
-    other_tables = sorted(available - set(tables))
+        policy = load_policy(conn)
+        available = ai_tables(conn, user, policy)
+        unavailable = [t for t in tables if t not in available]
+        if unavailable:
+            raise PlanError(f"Not available to the AI Builder: {', '.join(unavailable)}")
+        levels = {t: available[t] if include_samples else "schema" for t in tables}
+        sent = ", ".join(f"{t} ({level})" for t, level in levels.items())
+        authorize_generation(conn, user, policy, f"{settings.preset}/{settings.model} · {sent} · goal: {goal or 'none'}")
+        profiles = profile_tables(conn, levels, policy)
+    other_tables = sorted(available.keys() - set(tables))
+    withheld = [t for t, level in levels.items() if level == "schema"]
 
     started = time.monotonic()
-    messages: list = [{"role": "user", "content": _user_prompt(profiles, other_tables, goal, include_samples)}]
+    messages: list = [{"role": "user", "content": _user_prompt(profiles, other_tables, goal, withheld)}]
     attempts: list[dict] = []
     plan: Optional[Plan] = None
     report: Optional[dict] = None
@@ -418,7 +441,7 @@ def generate_plan(tables: list[str], goal: str = "", include_samples: bool = Tru
             })
             continue
 
-        plan, report = candidate, validate_plan(candidate)
+        plan, report = candidate, validate_plan(candidate, available)
         attempts.append({"round": round_no, "errors": report["errors"]})
         if not report["errors"]:
             break
@@ -487,11 +510,12 @@ def auto_layout(widgets: list[PlanWidget]) -> list[dict]:
     return layouts
 
 
-def apply_plan(plan: Plan) -> dict:
+def apply_plan(plan: Plan, user: User) -> dict:
     plan = plan.normalized()
     now = datetime.now(timezone.utc).isoformat()
     with db_lock() as conn:
         existing = list_available_tables(conn)
+        access = dict.fromkeys(ai_tables(conn, user, load_policy(conn)))
         seen: set[str] = set()
         for layer, items in (("silver", plan.silver), ("gold", plan.gold)):
             for t in items:
@@ -508,7 +532,8 @@ def apply_plan(plan: Plan) -> dict:
             for layer, items in (("silver", plan.silver), ("gold", plan.gold)):
                 for t in items:
                     current = t
-                    rows = run_transform(conn, t.sql, t.target_table)
+                    rows = run_transform(conn, t.sql, t.target_table, access)
+                    access[t.target_table] = None
                     tid = new_id()
                     conn.execute(
                         "INSERT INTO _transforms (id, name, sql_text, target_layer, target_table, source_tables, status, "
@@ -531,7 +556,7 @@ def apply_plan(plan: Plan) -> dict:
         kept, skipped = [], []
         for w in plan.dashboard.widgets:
             try:
-                result = run_query(conn, w.sql, max_rows=PREVIEW_ROWS)
+                result = run_query(conn, w.sql, access, max_rows=PREVIEW_ROWS)
             except Exception as e:
                 result = {"error": _clean_error(e)}
             if "error" in result or _spec_problems(w, result):

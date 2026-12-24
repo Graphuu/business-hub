@@ -7,16 +7,21 @@ hold the DuckDB lock while waiting on the model."""
 import time
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from access import User, require, require_admin, require_write
 from ai_generator import Plan, PlanError, apply_plan, generate_plan
+from ai_guardrails import AIPolicyError, ai_tables, generations_today, load_policy
 from ai_providers import (
     DEFAULT_ANTHROPIC_MODEL, OPENAI_COMPATIBLE_PRESETS, AIProviderError,
     AISettings, build_provider, load_settings, save_settings,
 )
+from db import db_lock
 
 router = APIRouter(prefix="/api/ai", tags=["ai"])
+
+can_use = require("ai.use")
 
 
 class SettingsUpdate(BaseModel):
@@ -78,19 +83,30 @@ def _merge(update: SettingsUpdate, current: AISettings) -> AISettings:
 
 
 @router.get("/settings")
-def get_settings():
-    return {"settings": load_settings().public(), "presets": _presets()}
+def get_settings(user: User = Depends(can_use)):
+    settings = load_settings()
+    with db_lock() as conn:
+        policy = load_policy(conn)
+        limits = {
+            "enabled": policy.enabled,
+            "provider_allowed": settings.is_local() or not policy.local_only,
+            "daily_limit": policy.daily_limit,
+            "used_today": generations_today(conn, user),
+            "tables": ai_tables(conn, user, policy),
+        }
+    return {"settings": settings.public(), "presets": _presets(), "policy": limits}
 
 
 @router.put("/settings")
-def put_settings(body: SettingsUpdate):
+def put_settings(body: SettingsUpdate, user: User = Depends(require_admin)):
+    user.audit = f"{body.preset or body.provider}/{body.model}"
     settings = _merge(body, load_settings())
     save_settings(settings)
     return {"settings": settings.public(), "presets": _presets()}
 
 
 @router.post("/test")
-def test_connection(body: TestRequest):
+def test_connection(body: TestRequest, user: User = Depends(require_admin)):
     """Tests either the saved settings or unsaved ones from the form."""
     settings = _merge(body.settings, load_settings()) if body.settings else load_settings()
     schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": False}
@@ -98,24 +114,34 @@ def test_connection(body: TestRequest):
     try:
         provider = build_provider(settings)
         provider.generate_json('Reply with the JSON object {"ok": true}.', [{"role": "user", "content": "Connection test."}], schema)
+    except AIPolicyError as e:
+        raise HTTPException(403, str(e))
     except AIProviderError as e:
         raise HTTPException(502, str(e))
     return {"ok": True, "model": settings.model, "elapsed_ms": int((time.monotonic() - started) * 1000)}
 
 
 @router.post("/plan")
-def plan(body: PlanRequest):
+def plan(body: PlanRequest, user: User = Depends(can_use)):
     try:
-        return generate_plan(body.tables, body.goal, body.include_samples)
+        return generate_plan(user, body.tables, body.goal, body.include_samples)
     except PlanError as e:
         raise HTTPException(400, str(e))
+    except AIPolicyError as e:
+        raise HTTPException(403, str(e))
     except AIProviderError as e:
         raise HTTPException(502, str(e))
 
 
-@router.post("/apply")
-def apply(body: ApplyRequest):
+@router.post("/apply", dependencies=[Depends(require("transforms.manage")), Depends(require("dashboards.manage"))])
+def apply(body: ApplyRequest, user: User = Depends(can_use)):
+    plan = body.plan.normalized()
+    user.audit = plan.dashboard.name
+    with db_lock() as conn:
+        for layer, items in (("silver", plan.silver), ("gold", plan.gold)):
+            for t in items:
+                require_write(conn, user, t.target_table, layer)
     try:
-        return apply_plan(body.plan)
+        return apply_plan(plan, user)
     except PlanError as e:
         raise HTTPException(400, str(e))

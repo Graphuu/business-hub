@@ -9,15 +9,16 @@ import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 import seed as seed_module
 import streaming
+from access import User, require_admin
 from db import db_lock
-from routers import ai, dashboards, datasets, ingest, integrations, pipelines, queries, transforms
+from routers import ai, auth, dashboards, datasets, iam, ingest, integrations, pipelines, queries, transforms
 
 
 @asynccontextmanager
@@ -45,6 +46,8 @@ app.include_router(queries.router)
 app.include_router(dashboards.router)
 app.include_router(ingest.router)
 app.include_router(ai.router)
+app.include_router(auth.router)
+app.include_router(iam.router)
 
 
 def resume_streaming_pipelines():
@@ -68,13 +71,13 @@ def health():
     return {"status": "ok"}
 
 
-@app.post("/api/seed/mock")
-def seed_mock():
+@app.post("/api/seed/mock", tags=["seed"])
+def seed_mock(user: User = Depends(require_admin)):
     return seed_module.seed_mock_demo()
 
 
-@app.post("/api/seed/reset")
-def reset_all():
+@app.post("/api/seed/reset", tags=["seed"])
+def reset_all(user: User = Depends(require_admin)):
     return seed_module.reset_all()
 
 
@@ -85,8 +88,10 @@ if _FRONTEND_DIST.exists():
 
     @app.get("/{full_path:path}")
     def serve_frontend(full_path: str):
-        candidate = _FRONTEND_DIST / full_path
-        if full_path and candidate.is_file():
+        # Resolved first: `../data/business_hub.duckdb` or an absolute path
+        # would otherwise serve any file on this machine.
+        candidate = (_FRONTEND_DIST / full_path).resolve()
+        if candidate.is_relative_to(_FRONTEND_DIST) and candidate.is_file():
             return FileResponse(candidate)
         return FileResponse(_FRONTEND_DIST / "index.html")
 

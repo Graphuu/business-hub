@@ -43,7 +43,11 @@ python run.py setup            # (re)install deps + rebuild the frontend, withou
 python run.py build            # rebuild the frontend only
 python run.py dev              # backend + Vite dev server together, for live-reloading frontend work
 python run.py reset            # delete local DuckDB/SQLite data files (asks first)
+python run.py reset-password ana   # set a new password for a locked-out user (stop the app first)
 ```
+
+After pulling a new version, run `python run.py setup` once to pick up new
+dependencies and rebuild the frontend.
 
 Prefer to run it by hand instead of through `run.py`:
 
@@ -112,8 +116,70 @@ The provider is your choice (the settings button on the AI Builder page):
 
 What gets sent: column names, types and summary stats for the selected
 tables, plus min/max values and 5 sample rows unless you untick "Share
-sample values". Keys are stored in the local DuckDB catalog and never
-returned to the browser.
+sample values". Values the AI policy marks as sensitive (see
+[Governance](#governance)) are always removed. Keys are stored in the local
+DuckDB catalog and never returned to the browser.
+
+## Governance
+
+Access control is off by default: whoever opens the app can do everything.
+Open **Governance** and create the first admin to turn it on. From then on
+everyone signs in, and only admins manage access.
+
+### Default users
+
+To try the roles without setting anything up, choose **Use the default users**
+on that same page instead. It creates one user per built-in role and signs you
+in as `admin`:
+
+| Username   | Password       | Role     | Can do                                                       | Data            |
+| ---------- | -------------- | -------- | ------------------------------------------------------------ | --------------- |
+| `admin`    | `hub-admin`    | Admin    | Everything, including users, rules and AI policy             | Everything      |
+| `engineer` | `hub-engineer` | Engineer | Sources, pipelines, transforms, SQL, dashboards, AI Builder  | Read and write  |
+| `analyst`  | `hub-analyst`  | Analyst  | SQL and dashboards                                           | Silver and gold |
+| `viewer`   | `hub-viewer`   | Viewer   | View dashboards                                              | Silver and gold |
+
+> **These passwords are public.** Change them (key icon in the sidebar, or
+> Governance → Users and roles) before anyone else can reach the app.
+> Governance lists every user who still has one. The default users are never
+> created on their own, and can't be added once you have your own admin.
+
+### Roles, rules and guardrails
+
+**Roles** decide which features a user gets. Admin, Engineer, Analyst and
+Viewer come built in; edit them or add your own. Admin is fixed, and the last
+active admin can't be removed.
+
+**Dataset rules** decide which data they see. A rule gives a user or a role
+no access, read or write on one dataset, a layer, or everything. The most
+specific rule decides (dataset, then layer, then everything; a user's own rule
+beats their role's), and no rule means no access. Read access can also:
+
+- **mask columns**: text reads `***`, other types are empty
+- **filter rows** with a SQL condition such as `country = 'BR'`
+
+Rules apply to queries, previews and every dashboard widget, for whoever is
+looking. Someone with masked or filtered access can't build transforms or AI
+plans from that data, because the copy would escape the restriction.
+
+**AI guardrails** apply on top, for everyone: turn AI off, allow only models on
+this machine, cap generations per user per day, set each dataset to samples,
+schema only or blocked, and list the column names whose values are never sent.
+Emails, card numbers and national IDs are also removed from any column, the
+goal text and the error messages sent back for repair.
+
+**The audit log** records every change, denied request, query, dashboard view,
+dataset preview and AI generation, including which tables went to which model.
+
+Know the limits:
+
+- Masks don't follow data into other tables. If an admin builds a silver table
+  from a masked bronze one, give the silver table its own rule.
+- Rules protect data inside the app. Anyone who can read the `data/` folder on
+  this machine can read everything, including stored credentials.
+- The server listens on this machine only, over plain HTTP. Put an HTTPS proxy
+  in front before letting others reach it.
+- Webhook endpoints use their own secret, not a user account.
 
 ## Frontend development
 
@@ -128,17 +194,24 @@ Work against `http://localhost:5173` during development. When done, `npm run
 build` regenerates `frontend/dist/`, which `main.py` serves directly — no
 need to keep the Vite dev server running for normal use.
 
+The access control and AI guardrail checks run with
+`cd backend && python test_governance.py` (in-memory database, no network).
+
 ## Architecture notes
 
 - **DuckDB is both catalog and warehouse.** Tables prefixed `_` (`_integrations`,
   `_pipelines`, `_transforms`, `_datasets`, `_saved_queries`, `_dashboards`,
-  `_widgets`) hold app metadata; everything else (`bronze_*`, `silver_*`,
+  `_widgets`, plus `_users`, `_roles`, `_sessions`, `_dataset_rules` and
+  `_audit_log`) hold app metadata; everything else (`bronze_*`, `silver_*`,
   `gold_*`) is real ingested/transformed data, queryable directly.
 - **Every user-supplied SQL statement is AST-validated** (`sql_guard.py`,
   via `sqlglot`) before it runs — only single read-only `SELECT`s against
   known non-catalog tables are allowed. Catalog tables are structurally
   invisible to transforms/queries, so a transform can never read another
   integration's stored credentials.
+- **Dataset rules are enforced in the SQL itself** (`access.py`). Every query
+  runs against the tables its user may read; masked or filtered ones are
+  replaced by a restricted `SELECT` before DuckDB sees the statement.
 - **A single `threading.Lock()`** serializes all DuckDB access, since FastAPI
   runs sync endpoints in a thread pool. Slow external I/O (HTTP calls, source
   DB reads) happens *outside* the lock; only the final DuckDB write is

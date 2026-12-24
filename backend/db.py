@@ -4,7 +4,7 @@ transforms, dashboards, widgets — plain tables prefixed `_`) and the
 data warehouse itself (bronze/silver/gold land as native DuckDB tables,
 no Delta Lake/object storage layer needed at this scale).
 
-One process-wide connection, guarded by a lock — this is a single-user
+One process-wide connection, guarded by a lock — this is a small-team
 local tool, not a multi-tenant service, so the simplicity of "one
 connection, serialize access" beats a pool. FastAPI's sync `def`
 endpoints already run in a thread pool, so without the lock, concurrent
@@ -26,7 +26,8 @@ DB_PATH = os.environ.get("BUSINESS_HUB_DB_PATH", str(_DATA_DIR / "business_hub.d
 _lock = threading.Lock()
 _conn: "duckdb.DuckDBPyConnection | None" = None
 
-_IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+# No leading underscore: `_` tables are the catalog, including users and roles.
+_IDENTIFIER_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_]*")
 
 
 def new_id() -> str:
@@ -36,10 +37,10 @@ def new_id() -> str:
 def safe_identifier(name: str) -> str:
     """Guards every table name spliced directly into DDL/SQL f-strings
     (target_table on a pipeline/transform, dataset table_name) against
-    anything but a plain identifier — cheap insurance even in a
-    single-user local tool."""
-    if not _IDENTIFIER_RE.match(name or ""):
-        raise ValueError(f"Invalid identifier: {name!r} (letters, digits, underscore; must not start with a digit)")
+    anything but a plain identifier, and against naming a catalog table —
+    a pipeline targeting `_users` would replace the user list."""
+    if not _IDENTIFIER_RE.fullmatch(name or ""):
+        raise ValueError(f"Invalid identifier: {name!r} (letters, digits, underscore; must start with a letter)")
     return name
 
 
@@ -148,5 +149,54 @@ def _init_schema(conn: duckdb.DuckDBPyConnection) -> None:
             spec VARCHAR NOT NULL,
             layout VARCHAR NOT NULL,
             created_at TIMESTAMP DEFAULT current_timestamp
+        )
+    """)
+    # Access control (see access.py). Timestamps here are naive UTC.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS _roles (
+            id VARCHAR PRIMARY KEY,
+            name VARCHAR NOT NULL,
+            description VARCHAR NOT NULL,
+            permissions VARCHAR NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS _users (
+            id VARCHAR PRIMARY KEY,
+            username VARCHAR NOT NULL,
+            display_name VARCHAR NOT NULL,
+            password_hash VARCHAR NOT NULL,
+            role_id VARCHAR NOT NULL,
+            active BOOLEAN NOT NULL DEFAULT TRUE,
+            default_password BOOLEAN NOT NULL DEFAULT FALSE,
+            last_login_at TIMESTAMP,
+            created_at TIMESTAMP NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS _sessions (
+            token_hash VARCHAR PRIMARY KEY,
+            user_id VARCHAR NOT NULL,
+            expires_at TIMESTAMP NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS _dataset_rules (
+            subject_type VARCHAR NOT NULL,
+            subject_id VARCHAR NOT NULL,
+            scope VARCHAR NOT NULL,
+            access VARCHAR NOT NULL,
+            masked_columns VARCHAR NOT NULL,
+            row_filter VARCHAR NOT NULL,
+            PRIMARY KEY (subject_type, subject_id, scope)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS _audit_log (
+            at TIMESTAMP NOT NULL,
+            username VARCHAR NOT NULL,
+            action VARCHAR NOT NULL,
+            outcome VARCHAR NOT NULL,
+            detail VARCHAR NOT NULL
         )
     """)

@@ -3,6 +3,7 @@ import { ArrowLeft, Pencil, Plus, Sparkles, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { deleteWidget, getDashboardData, updateLayout } from '../api/businessHub'
+import { useAuth } from '../components/Auth'
 import DashboardGrid from '../components/DashboardGrid'
 import { useToast } from '../components/Toast'
 import WidgetEditorModal from '../components/WidgetEditorModal'
@@ -11,6 +12,7 @@ export default function DashboardViewer() {
   const { id } = useParams()
   const navigate = useNavigate()
   const toast = useToast()
+  const canEdit = useAuth().can('dashboards.manage')
 
   const [dashboard, setDashboard] = useState(null)
   const [widgets, setWidgets] = useState([])
@@ -93,7 +95,7 @@ export default function DashboardViewer() {
               <Plus size={13} /> Add Widget
             </button>
           )}
-          <motion.button
+          {canEdit && <motion.button
             whileTap={{ scale: 0.96 }}
             onClick={() => setEditMode((v) => !v)}
             className="flex items-center gap-2 text-[13px] font-medium px-4 py-2 rounded-lg"
@@ -105,7 +107,7 @@ export default function DashboardViewer() {
           >
             {editMode ? <X size={13} /> : <Pencil size={13} />}
             {editMode ? 'Done Editing' : 'Edit Dashboard'}
-          </motion.button>
+          </motion.button>}
         </div>
       </div>
 
@@ -113,9 +115,11 @@ export default function DashboardViewer() {
         <div className="text-center py-24" style={{ color: 'var(--text-tertiary)' }}>
           <Sparkles size={28} className="mx-auto mb-3 opacity-30" />
           <p className="mb-3 text-sm">This dashboard has no widgets yet.</p>
-          <button onClick={editMode ? openAddWidget : () => setEditMode(true)} className="text-sm" style={{ color: 'var(--accent-ink)' }}>
-            {editMode ? 'Add your first widget' : 'Enter edit mode to add one'}
-          </button>
+          {canEdit && (
+            <button onClick={editMode ? openAddWidget : () => setEditMode(true)} className="text-sm" style={{ color: 'var(--accent-ink)' }}>
+              {editMode ? 'Add your first widget' : 'Enter edit mode to add one'}
+            </button>
+          )}
         </div>
       ) : (
         <DashboardGrid

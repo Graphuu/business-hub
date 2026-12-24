@@ -2,8 +2,9 @@ import { motion } from 'framer-motion'
 import { ArrowUpRight, LayoutDashboard, Plug, Sparkles, Wand2, Workflow } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { listDashboards, listDatasets, listIntegrations, listPipelines, seedMockDemo } from '../api/businessHub'
+import { listDashboards, listDatasets, listIntegrations, seedMockDemo } from '../api/businessHub'
 import AnimatedNumber from '../components/AnimatedNumber'
+import { useAuth } from '../components/Auth'
 import { useToast } from '../components/Toast'
 
 const EASE = [0.16, 1, 0.3, 1]
@@ -11,27 +12,27 @@ const EASE = [0.16, 1, 0.3, 1]
 export default function Overview() {
   const toast = useToast()
   const navigate = useNavigate()
+  const { user, can } = useAuth()
+  const managesSources = can('sources.manage')
   const [datasets, setDatasets] = useState([])
-  const [pipelines, setPipelines] = useState([])
   const [integrations, setIntegrations] = useState([])
   const [dashboards, setDashboards] = useState([])
   const [loading, setLoading] = useState(true)
   const [seeding, setSeeding] = useState(false)
 
   useEffect(() => {
-    Promise.all([listDatasets(), listPipelines(), listIntegrations(), listDashboards()])
-      .then(([d, p, i, db]) => {
+    Promise.all([listDatasets(), managesSources ? listIntegrations() : [], listDashboards()])
+      .then(([d, i, db]) => {
         setDatasets(d)
-        setPipelines(p)
         setIntegrations(i)
         setDashboards(db)
       })
       .finally(() => setLoading(false))
-  }, [])
+  }, [managesSources])
 
   const totalRows = datasets.reduce((s, d) => s + (d.row_count || 0), 0)
   const goldCount = datasets.filter((d) => d.layer === 'gold').length
-  const isEmpty = !loading && integrations.length === 0
+  const isEmpty = !loading && managesSources && integrations.length === 0
 
   const runSeed = async () => {
     setSeeding(true)
@@ -102,18 +103,22 @@ export default function Overview() {
             <button onClick={() => navigate(`/dashboards/${dashboards[0].id}`)} className="bh-btn-primary flex items-center gap-1.5 !px-5 !py-2.5 !text-sm">
               Open Dashboard <ArrowUpRight size={15} />
             </button>
-          ) : (
+          ) : user.is_admin && (
             <button onClick={runSeed} disabled={seeding} className="bh-btn-primary flex items-center gap-2 !px-5 !py-2.5 !text-sm">
               <Sparkles size={14} className={seeding ? 'animate-spin' : ''} />
               {seeding ? 'Seeding…' : 'Seed Demo Data'}
             </button>
           )}
-          <button onClick={() => navigate('/ai')} className="bh-btn-ghost flex items-center gap-1.5 !px-5 !py-2.5 !text-sm">
-            <Wand2 size={14} /> Build with AI
-          </button>
-          <button onClick={() => navigate('/sources')} className="bh-btn-ghost !px-5 !py-2.5 !text-sm">
-            Connect a Source
-          </button>
+          {can('ai.use') && (
+            <button onClick={() => navigate('/ai')} className="bh-btn-ghost flex items-center gap-1.5 !px-5 !py-2.5 !text-sm">
+              <Wand2 size={14} /> Build with AI
+            </button>
+          )}
+          {managesSources && (
+            <button onClick={() => navigate('/sources')} className="bh-btn-ghost !px-5 !py-2.5 !text-sm">
+              Connect a Source
+            </button>
+          )}
         </motion.div>
       </section>
 

@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { applyAIPlan, generateAIPlan, getAISettings, listDatasets } from '../api/businessHub'
 import AISettingsModal from '../components/AISettingsModal'
+import { useAuth } from '../components/Auth'
 import { Checkbox, TextArea } from '../components/FormFields'
 import PageHeader from '../components/PageHeader'
 import { useToast } from '../components/Toast'
@@ -33,9 +34,11 @@ const GOAL_IDEAS = [
 export default function AIBuilder() {
   const toast = useToast()
   const navigate = useNavigate()
+  const isAdmin = useAuth().user.is_admin
   const [datasets, setDatasets] = useState([])
   const [loading, setLoading] = useState(true)
   const [settings, setSettings] = useState(null)
+  const [policy, setPolicy] = useState(null)
   const [showSettings, setShowSettings] = useState(false)
 
   const [selected, setSelected] = useState(new Set())
@@ -51,7 +54,8 @@ export default function AIBuilder() {
       .then(([d, s]) => {
         setDatasets(d)
         setSettings(s.settings)
-        const bronze = d.filter((x) => x.layer === 'bronze')
+        setPolicy(s.policy)
+        const bronze = d.filter((x) => x.layer === 'bronze' && s.policy.tables[x.table_name.toLowerCase()])
         if (bronze.length <= 4) setSelected(new Set(bronze.map((x) => x.table_name)))
       })
       .catch(() => toast.error('Failed to load data'))
@@ -69,6 +73,15 @@ export default function AIBuilder() {
       return next
     })
 
+  // Usage and what the policy allows both change after a run or a save.
+  const reloadSettings = () =>
+    getAISettings()
+      .then((s) => {
+        setSettings(s.settings)
+        setPolicy(s.policy)
+      })
+      .catch(() => {})
+
   const generate = async () => {
     if (!providerReady) {
       setShowSettings(true)
@@ -82,6 +95,8 @@ export default function AIBuilder() {
     } catch (e) {
       toast.error(e.response?.data?.detail || 'Generation failed')
       setPhase('setup')
+    } finally {
+      reloadSettings()
     }
   }
 
@@ -105,7 +120,7 @@ export default function AIBuilder() {
         eyebrow="AI Builder"
         title="Bronze to dashboard, generated"
         description="Pick raw tables and describe what you want to learn. The AI designs silver and gold layers plus a dashboard, then every query is dry-run against your data before anything is created."
-        actions={<ProviderChip settings={settings} onClick={() => setShowSettings(true)} />}
+        actions={isAdmin && <ProviderChip settings={settings} onClick={() => setShowSettings(true)} />}
       />
 
       <AnimatePresence mode="wait">
@@ -113,6 +128,8 @@ export default function AIBuilder() {
           <motion.div key="setup" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={{ duration: 0.35, ease: EASE }}>
             <SetupStep
               loading={loading}
+              blocker={policyBlocker(policy) || (!providerReady && !isAdmin ? 'No AI provider is set up yet. Ask an admin.' : '')}
+              policy={policy}
               bronze={bronze}
               selected={selected}
               toggle={toggle}
@@ -138,7 +155,7 @@ export default function AIBuilder() {
         )}
       </AnimatePresence>
 
-      <AISettingsModal open={showSettings} onClose={() => setShowSettings(false)} onSaved={setSettings} />
+      <AISettingsModal open={showSettings} onClose={() => setShowSettings(false)} onSaved={reloadSettings} />
     </div>
   )
 }
@@ -156,7 +173,7 @@ function ProviderChip({ settings, onClick }) {
 
 // ─── Step 1: setup ──────────────────────────────────────────────────────
 
-function SetupStep({ loading, bronze, selected, toggle, goal, setGoal, includeSamples, setIncludeSamples, providerReady, onGenerate, onSeed }) {
+function SetupStep({ loading, blocker, policy, bronze, selected, toggle, goal, setGoal, includeSamples, setIncludeSamples, providerReady, onGenerate, onSeed }) {
   if (loading) return <div className="h-72 rounded-xl animate-pulse" style={{ background: 'var(--surface)' }} />
 
   if (bronze.length === 0) {
@@ -179,12 +196,14 @@ function SetupStep({ loading, bronze, selected, toggle, goal, setGoal, includeSa
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-4">
           {bronze.map((d) => {
             const on = selected.has(d.table_name)
+            const level = policy?.tables[d.table_name.toLowerCase()]
             return (
               <motion.button
                 key={d.id}
                 whileTap={{ scale: 0.98 }}
                 onClick={() => toggle(d.table_name)}
-                className="text-left px-3.5 py-3 rounded-md flex items-center gap-3 transition-colors"
+                disabled={!level}
+                className="text-left px-3.5 py-3 rounded-md flex items-center gap-3 transition-colors disabled:opacity-60"
                 style={{
                   border: `1px solid ${on ? 'var(--accent)' : 'var(--hairline-strong)'}`,
                   background: on ? 'var(--accent-soft)' : 'var(--surface)',
@@ -199,7 +218,8 @@ function SetupStep({ loading, bronze, selected, toggle, goal, setGoal, includeSa
                 <span className="min-w-0">
                   <span className="block text-[13px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>{d.name}</span>
                   <span className="block font-mono-num text-[11px] truncate" style={{ color: 'var(--text-tertiary)' }}>
-                    {d.table_name} · {(d.row_count ?? 0).toLocaleString('en-US')} rows
+                    {level ? `${d.table_name} · ${(d.row_count ?? 0).toLocaleString('en-US')} rows` : 'Not available to AI'}
+                    {level === 'schema' && ' · schema only'}
                   </span>
                 </span>
               </motion.button>
@@ -231,20 +251,32 @@ function SetupStep({ loading, bronze, selected, toggle, goal, setGoal, includeSa
           <p className="text-[11px] mt-1.5 leading-relaxed flex gap-1.5" style={{ color: 'var(--text-tertiary)' }}>
             <ShieldCheck size={12} className="flex-shrink-0 mt-px" />
             {includeSamples
-              ? 'Column types, stats, min/max and 5 sample rows per table are sent to your provider. Better SQL, less privacy.'
+              ? 'Column types, stats, min/max and 5 sample rows per table are sent to your provider, minus values your AI policy marks as sensitive. Better SQL, less privacy.'
               : 'Only column names, types and counts are sent — no actual values.'}
           </p>
         </div>
 
         <div className="mt-auto pt-6">
-          <button onClick={onGenerate} disabled={selected.size === 0} className="bh-btn-primary w-full flex items-center justify-center gap-2 !py-3 !text-sm">
+          {blocker && <p className="text-[12px] mb-3 flex gap-1.5" style={{ color: 'var(--danger)' }}><CircleAlert size={14} className="flex-shrink-0 mt-px" /> {blocker}</p>}
+          {!blocker && policy?.daily_limit > 0 && (
+            <p className="text-[12px] mb-3" style={{ color: 'var(--text-secondary)' }}>{policy.daily_limit - policy.used_today} of {policy.daily_limit} generations left today</p>
+          )}
+          <button onClick={onGenerate} disabled={selected.size === 0 || !!blocker} className="bh-btn-primary w-full flex items-center justify-center gap-2 !py-3 !text-sm">
             <Wand2 size={15} />
-            {providerReady ? `Generate from ${selected.size} table${selected.size === 1 ? '' : 's'}` : 'Set up an AI provider'}
+            {providerReady || blocker ? `Generate from ${selected.size} table${selected.size === 1 ? '' : 's'}` : 'Set up an AI provider'}
           </button>
         </div>
       </div>
     </div>
   )
+}
+
+function policyBlocker(policy) {
+  if (!policy) return ''
+  if (!policy.enabled) return 'AI is turned off by your administrator.'
+  if (!policy.provider_allowed) return 'AI policy only allows models running on this machine, and the current provider is not.'
+  if (policy.daily_limit > 0 && policy.used_today >= policy.daily_limit) return `You've used all ${policy.daily_limit} AI generations for today.`
+  return ''
 }
 
 function StepLabel({ n, label }) {

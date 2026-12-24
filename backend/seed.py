@@ -16,7 +16,7 @@ from pathlib import Path
 from db import db_lock, new_id
 from ingestion import run_pipeline_ingestion
 from mock_orders import generate_mock_orders_db
-from transform_runner import run_transform
+from transform_runner import list_available_tables, run_transform
 
 _DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 MOCK_ORDERS_DB_PATH = _DATA_DIR / "mock_orders.sqlite"
@@ -261,14 +261,15 @@ def seed_mock_demo() -> dict:
         _upsert_dataset(conn, "Customers (Bronze)", "bronze_customers", "bronze", api_rows, "pipeline", api_pipeline_id)
 
         silver_id = _find_or_create_transform(conn, "Clean Orders (Silver)", SILVER_SQL, "silver", "silver_orders")
-        silver_rows = run_transform(conn, SILVER_SQL, "silver_orders")
+        silver_rows = run_transform(conn, SILVER_SQL, "silver_orders", {"bronze_orders": None})
         conn.execute("UPDATE _transforms SET status = 'active', last_run_at = ?, last_run_status = 'success' WHERE id = ?", [_now(), silver_id])
         _upsert_dataset(conn, "Clean Orders (Silver)", "silver_orders", "silver", silver_rows, "transform", silver_id)
 
         gold_ids = {}
+        access = dict.fromkeys(t.lower() for t in list_available_tables(conn))
         for spec in GOLD_TRANSFORMS:
             tid = _find_or_create_transform(conn, spec["name"], spec["sql"], "gold", spec["target_table"])
-            rows_written = run_transform(conn, spec["sql"], spec["target_table"])
+            rows_written = run_transform(conn, spec["sql"], spec["target_table"], access)
             conn.execute("UPDATE _transforms SET status = 'active', last_run_at = ?, last_run_status = 'success' WHERE id = ?", [_now(), tid])
             _upsert_dataset(conn, spec["name"], spec["target_table"], "gold", rows_written, "transform", tid)
             gold_ids[spec["name"]] = tid

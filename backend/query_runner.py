@@ -4,19 +4,18 @@ transforms, capped at a max row count for interactive use. Pure-DuckDB
 — callers pass an already-locked `conn`.
 """
 
-from sql_guard import SqlGuardError, validate_read_only_sql
-from transform_runner import list_available_tables
+from typing import Optional
+
+from sql_guard import SqlGuardError, guarded_sql
 
 MAX_ROWS = 5000
 
 
-def run_query(conn, sql_text: str, max_rows: int = MAX_ROWS) -> dict:
-    allowed = list_available_tables(conn)
+def run_query(conn, sql_text: str, access: dict[str, Optional[str]], max_rows: int = MAX_ROWS) -> dict:
     try:
-        root = validate_read_only_sql(sql_text, allowed)
+        rendered = guarded_sql(sql_text, access)
     except SqlGuardError as e:
         return {"error": str(e)}
-    rendered = root.sql(dialect="duckdb")
     limited = f"SELECT * FROM ({rendered}) AS _guarded LIMIT {int(max_rows)}"
     cursor = conn.execute(limited)
     columns = [d[0] for d in cursor.description]

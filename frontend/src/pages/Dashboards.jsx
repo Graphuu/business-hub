@@ -3,6 +3,7 @@ import { LayoutDashboard, Plus, Wand2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { createDashboard, listDashboards } from '../api/businessHub'
+import { useAuth } from '../components/Auth'
 import EmptyState from '../components/EmptyState'
 import { Field, Input } from '../components/FormFields'
 import Modal from '../components/Modal'
@@ -12,6 +13,7 @@ import { useToast } from '../components/Toast'
 export default function Dashboards() {
   const toast = useToast()
   const navigate = useNavigate()
+  const { can } = useAuth()
   const [dashboards, setDashboards] = useState([])
   const [loading, setLoading] = useState(true)
   const [showCreate, setShowCreate] = useState(false)
@@ -34,12 +36,16 @@ export default function Dashboards() {
         description="Animated, fully editable canvases built on saved queries."
         actions={
           <>
-            <button onClick={() => navigate('/ai')} className="bh-btn-ghost flex items-center gap-2">
-              <Wand2 size={13} /> Generate with AI
-            </button>
-            <button onClick={() => setShowCreate(true)} className="bh-btn-primary flex items-center gap-2">
-              <Plus size={13} /> New Dashboard
-            </button>
+            {can('ai.use') && (
+              <button onClick={() => navigate('/ai')} className="bh-btn-ghost flex items-center gap-2">
+                <Wand2 size={13} /> Generate with AI
+              </button>
+            )}
+            {can('dashboards.manage') && (
+              <button onClick={() => setShowCreate(true)} className="bh-btn-primary flex items-center gap-2">
+                <Plus size={13} /> New Dashboard
+              </button>
+            )}
           </>
         }
       />
@@ -54,7 +60,7 @@ export default function Dashboards() {
         <EmptyState
           icon={LayoutDashboard}
           title="No dashboards yet."
-          action={
+          action={can('dashboards.manage') &&
             <button onClick={() => setShowCreate(true)} className="text-sm" style={{ color: 'var(--accent-ink)' }}>
               Build your first dashboard
             </button>

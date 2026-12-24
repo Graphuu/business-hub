@@ -7,8 +7,9 @@ and streaming.py for how data actually arrives for these)."""
 import json
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
+from access import User, require
 from db import db_lock, new_id
 from ingestion import IngestionError, test_connection
 from schemas import IntegrationCreate, IntegrationOut
@@ -20,22 +21,28 @@ _COLUMNS = "id, name, type, config, created_at"
 VALID_TYPES = ("sqlite", "postgresql", "api", "bigquery", "athena", "webhook", "aws_sqs", "gcp_pubsub")
 
 
-def _row_to_out(row) -> dict:
+can_manage = require("sources.manage")
+# Pipeline builders pick a source by name; they don't get its credentials.
+can_list = require("sources.manage", "pipelines.manage")
+
+
+def _row_to_out(row, user: User) -> dict:
     return {
         "id": row[0], "name": row[1], "type": row[2],
-        "config": json.loads(row[3]), "created_at": str(row[4]),
+        "config": json.loads(row[3]) if "sources.manage" in user.permissions else {}, "created_at": str(row[4]),
     }
 
 
 @router.get("", response_model=list[IntegrationOut])
-def list_integrations():
+def list_integrations(user: User = Depends(can_list)):
     with db_lock() as conn:
         rows = conn.execute(f"SELECT {_COLUMNS} FROM _integrations ORDER BY created_at").fetchall()
-    return [_row_to_out(r) for r in rows]
+    return [_row_to_out(r, user) for r in rows]
 
 
 @router.post("", response_model=IntegrationOut)
-def create_integration(body: IntegrationCreate):
+def create_integration(body: IntegrationCreate, user: User = Depends(can_manage)):
+    user.audit = body.name
     if body.type not in VALID_TYPES:
         raise HTTPException(400, f"type must be one of: {', '.join(VALID_TYPES)}")
     iid = new_id()
@@ -46,20 +53,20 @@ def create_integration(body: IntegrationCreate):
             [iid, body.name, body.type, json.dumps(body.config), now],
         )
         row = conn.execute(f"SELECT {_COLUMNS} FROM _integrations WHERE id = ?", [iid]).fetchone()
-    return _row_to_out(row)
+    return _row_to_out(row, user)
 
 
 @router.get("/{integration_id}", response_model=IntegrationOut)
-def get_integration(integration_id: str):
+def get_integration(integration_id: str, user: User = Depends(can_list)):
     with db_lock() as conn:
         row = conn.execute(f"SELECT {_COLUMNS} FROM _integrations WHERE id = ?", [integration_id]).fetchone()
     if not row:
         raise HTTPException(404, "Integration not found")
-    return _row_to_out(row)
+    return _row_to_out(row, user)
 
 
 @router.put("/{integration_id}", response_model=IntegrationOut)
-def update_integration(integration_id: str, body: IntegrationCreate):
+def update_integration(integration_id: str, body: IntegrationCreate, user: User = Depends(can_manage)):
     with db_lock() as conn:
         existing = conn.execute("SELECT id FROM _integrations WHERE id = ?", [integration_id]).fetchone()
         if not existing:
@@ -69,11 +76,11 @@ def update_integration(integration_id: str, body: IntegrationCreate):
             [body.name, body.type, json.dumps(body.config), integration_id],
         )
         row = conn.execute(f"SELECT {_COLUMNS} FROM _integrations WHERE id = ?", [integration_id]).fetchone()
-    return _row_to_out(row)
+    return _row_to_out(row, user)
 
 
 @router.delete("/{integration_id}")
-def delete_integration(integration_id: str):
+def delete_integration(integration_id: str, user: User = Depends(can_manage)):
     with db_lock() as conn:
         in_use = conn.execute("SELECT COUNT(*) FROM _pipelines WHERE integration_id = ?", [integration_id]).fetchone()[0]
         if in_use:
@@ -83,7 +90,7 @@ def delete_integration(integration_id: str):
 
 
 @router.post("/test-config")
-def test_integration_config(body: IntegrationCreate):
+def test_integration_config(body: IntegrationCreate, user: User = Depends(can_manage)):
     try:
         test_connection(body.type, body.config)
         return {"status": "ok", "message": "Connection succeeded"}
@@ -94,7 +101,7 @@ def test_integration_config(body: IntegrationCreate):
 
 
 @router.post("/{integration_id}/test")
-def test_integration(integration_id: str):
+def test_integration(integration_id: str, user: User = Depends(can_manage)):
     with db_lock() as conn:
         row = conn.execute("SELECT type, config FROM _integrations WHERE id = ?", [integration_id]).fetchone()
     if not row:

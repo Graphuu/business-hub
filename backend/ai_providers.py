@@ -24,10 +24,12 @@ import os
 import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import anthropic
 import httpx
 
+from ai_guardrails import AIPolicyError, load_policy
 from db import db_lock
 
 SETTINGS_KEY = "ai"
@@ -80,6 +82,15 @@ class AISettings:
             return os.environ.get("ANTHROPIC_API_KEY", "")
         return os.environ.get("OPENAI_API_KEY", "") if self.preset == "openai" else ""
 
+    def effective_base_url(self) -> str:
+        return self.base_url or OPENAI_COMPATIBLE_PRESETS.get(self.preset, {}).get("base_url", "")
+
+    def is_local(self) -> bool:
+        """On this machine, and not an Ollama cloud model (`...-cloud`),
+        which a local Ollama forwards to its servers."""
+        host = urlsplit(self.effective_base_url()).hostname
+        return host in ("localhost", "127.0.0.1", "::1") and not self.model.endswith("cloud")
+
 
 def load_settings() -> AISettings:
     with db_lock() as conn:
@@ -104,10 +115,14 @@ def save_settings(settings: AISettings) -> None:
 def build_provider(settings: AISettings):
     if not settings.model:
         raise AIProviderError("No model configured. Open AI settings and choose a model.")
+    with db_lock() as conn:
+        local_only = load_policy(conn).local_only
+    if local_only and not settings.is_local():
+        raise AIPolicyError("AI policy only allows models running on this machine.")
     if settings.provider == "anthropic":
         return AnthropicProvider(settings.model, api_key=settings.api_key or None, base_url=settings.base_url or None)
     if settings.provider == "openai_compatible":
-        base_url = settings.base_url or OPENAI_COMPATIBLE_PRESETS.get(settings.preset, {}).get("base_url", "")
+        base_url = settings.effective_base_url()
         if not base_url:
             raise AIProviderError("No base URL configured for the OpenAI-compatible provider.")
         return OpenAICompatibleProvider(settings.model, base_url=base_url, api_key=settings.api_key or settings._env_key() or None)
